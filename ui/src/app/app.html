@@ -1,4 +1,4 @@
-<app-navbar />
+<app-navbar [showSignOut]="downloads.configuration['OIDC_SESSION'] === true" />
 
 <main role="main" class="container container-xl">
   <form #f="ngForm">

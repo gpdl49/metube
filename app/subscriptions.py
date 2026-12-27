@@ -22,6 +22,7 @@ from dl_formats import merge_ytdl_option_layers
 from download_options import DownloadOptions
 from state_store import AtomicJsonStore
 from url_guard import validate_url, download_proxies, socket_guard_scope
+from user_data import UserConfig, confine_ytdl_state
 
 log = logging.getLogger("subscriptions")
 
@@ -145,6 +146,9 @@ def _build_ydl_params(
         # get those files rewritten on every check interval. See issue #1040.
         "allow_playlist_files": False,
     }
+    if isinstance(config, UserConfig):
+        params["paths"] = {"home": config.DOWNLOAD_DIR, "temp": config.TEMP_DIR}
+    confine_ytdl_state(config, params)
     # Leave YouTube's hidden private/deleted placeholders out of the scan. A
     # video added to a playlist while still private would otherwise be marked
     # seen, fail to download, and never be queued once it is published. Left
@@ -734,6 +738,11 @@ class SubscriptionManager:
             return
         # bg_tasks.create_task already logs unexpected task failures with the name.
         self._loop_task = bg_tasks.create_task(self._periodic_loop(), name="subscription_loop")
+
+    async def stop_background_loop(self) -> None:
+        if self._loop_task is not None:
+            self._loop_task.cancel()
+            await asyncio.gather(self._loop_task, return_exceptions=True)
 
     async def _periodic_loop(self) -> None:
         while True:

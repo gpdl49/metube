@@ -18,15 +18,20 @@ import mimetypes
 import pathlib
 import re
 import signal
+import tempfile
 import time
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 from watchfiles import awatch
 
+from clip_broker import register_clip_routes
 import bg_tasks
 import format_catalog
-from ytdl import DownloadQueueNotifier, DownloadQueue, Download
+from ytdl import DownloadQueueNotifier, DownloadQueue, DownloadWorkers, Download, _is_within_directory
 from download_options import DownloadOptions
+from oidc_provider import OidcSettings
+from oidc_web import AuthenticatedSocketServer, OidcAccessLogger, OidcWeb
 from subscriptions import SubscriptionManager, SubscriptionNotifier, SubscriptionInfo, browse_playlist, coerce_optional_bool
+from user_data import OWNER_KEY, UserConfig, is_private_path, owner_key, state_root
 from yt_dlp.version import __version__ as yt_dlp_version
 
 log = logging.getLogger('main')
@@ -34,6 +39,7 @@ log = logging.getLogger('main')
 _NIGHTLY_TIME_RE = re.compile(r'^([01]\d|2[0-3]):[0-5]\d$')
 _RESTART_FOR_UPDATE = False
 _STOPPING = False
+_SHARED_ROOM = 'metube:shared'
 
 def _request_graceful_exit() -> None:
     """Begin the shutdown, unless it has begun.
@@ -113,6 +119,7 @@ class Config:
         'DOWNLOAD_DIR': '.',
         'AUDIO_DOWNLOAD_DIR': '%%DOWNLOAD_DIR',
         'TEMP_DIR': '%%DOWNLOAD_DIR',
+        'SIPHON_CLIP_BROKER': 'false',
         'DOWNLOAD_DIRS_INDEXABLE': 'false',
         'CUSTOM_DIRS': 'true',
         'CREATE_CUSTOM_DIRS': 'true',
@@ -121,6 +128,16 @@ class Config:
         'DELETE_FILE_ON_TRASHCAN': 'false',
         'STATE_DIR': '.',
         'URL_PREFIX': '',
+        'OIDC_ENABLED': 'false',
+        'OIDC_ISSUER': '',
+        'OIDC_PUBLIC_URL': '',
+        'OIDC_CLIENT_ID': '',
+        'OIDC_CLIENT_SECRET': '',
+        'OIDC_API_CLIENT_ID': '',
+        'OIDC_API_CLIENT_SECRET': '',
+        'OIDC_API_AUDIENCE': '',
+        'OIDC_REQUIRED_ROLE': '',
+        'OIDC_API_ALLOWED_CLIENT_IDS': '',
         'PUBLIC_HOST_URL': 'download/',
         'PUBLIC_HOST_AUDIO_URL': 'audio_download/',
         'OUTPUT_TEMPLATE': '%(title)s.%(ext)s',
@@ -153,14 +170,14 @@ class Config:
         'YTDL_NIGHTLY_UPDATE_TIME': '',
     }
 
-    _BOOLEAN = ('DOWNLOAD_DIRS_INDEXABLE', 'CUSTOM_DIRS', 'CREATE_CUSTOM_DIRS', 'HTTPS', 'ENABLE_ACCESSLOG', 'ALLOW_YTDL_OPTIONS_OVERRIDES', 'ALLOW_PRIVATE_ADDRESSES')
+    _BOOLEAN = ('SIPHON_CLIP_BROKER', 'DOWNLOAD_DIRS_INDEXABLE', 'CUSTOM_DIRS', 'CREATE_CUSTOM_DIRS', 'HTTPS', 'ENABLE_ACCESSLOG', 'ALLOW_YTDL_OPTIONS_OVERRIDES', 'ALLOW_PRIVATE_ADDRESSES', 'OIDC_ENABLED')
 
     def __init__(self):
         for k, v in self._DEFAULTS.items():
             setattr(self, k, os.environ.get(k, v))
 
         for k, v in self.__dict__.items():
-            if isinstance(v, str) and v.startswith('%%'):
+            if not k.startswith('OIDC_') and isinstance(v, str) and v.startswith('%%'):
                 setattr(self, k, getattr(self, v[2:]))
             if k in self._BOOLEAN:
                 if v not in ('true', 'false', 'True', 'False', 'on', 'off', '1', '0'):
@@ -197,6 +214,10 @@ class Config:
 
         if not self.URL_PREFIX.endswith('/'):
             self.URL_PREFIX += '/'
+
+        if self.SIPHON_CLIP_BROKER and not self.OIDC_ENABLED:
+            raise ValueError('SIPHON_CLIP_BROKER requires OIDC_ENABLED')
+        self.oidc_settings = OidcSettings.from_config(self) if self.OIDC_ENABLED else None
 
         # Strip trailing slashes from the download directories. get_custom_dirs()
         # builds the folder dropdown by removing the base path as a prefix from
@@ -479,6 +500,23 @@ def _is_within_state_dir(real_target: str) -> bool:
     return real_target == _STATE_DIR_REAL or real_target.startswith(_STATE_DIR_REAL + os.sep)
 
 
+def _oidc_enabled() -> bool:
+    # The native-auth integration owns this flag and sets oidc_owner on the
+    # authenticated aiohttp request, including the Engine.IO handshake.
+    return getattr(config, 'OIDC_ENABLED', False)
+
+
+def _oidc_owner(request) -> tuple[str, str] | None:
+    if request is not None and 'oidc_owner' in request:
+        owner = request['oidc_owner']
+        if isinstance(owner, tuple) and len(owner) == 2 and all(isinstance(v, str) and v for v in owner):
+            return owner
+        raise web.HTTPUnauthorized()
+    if _oidc_enabled():
+        raise web.HTTPUnauthorized()
+    return None
+
+
 # Downloaded files are served from MeTube's own origin, and what's in them is
 # the remote site's choice: yt-dlp keeps extensions such as svg and xml, which a
 # browser runs scripts in. A sandboxed document gets an opaque origin and no
@@ -494,19 +532,32 @@ def _sandbox_download(content_type: str) -> bool:
 
 @web.middleware
 async def state_dir_guard(request, handler):
-    for prefix, base in (
-        (config.URL_PREFIX + 'download/', config.DOWNLOAD_DIR),
-        (config.URL_PREFIX + 'audio_download/', config.AUDIO_DOWNLOAD_DIR),
-    ):
-        if request.path.startswith(prefix):
-            # request.path is already percent-decoded by aiohttp; decoding it
-            # again would mangle a download whose filename contains a literal
-            # '%' (e.g. "%" turning into a truncated escape) into a false 404.
-            rel = request.path[len(prefix):]
-            target = os.path.realpath(os.path.join(base, rel))
-            if _is_within_state_dir(target):
+    resource = request.match_info.route.resource
+    if not isinstance(resource, web.StaticResource):
+        return await handler(request)
+
+    prefix = resource.canonical
+    filename = request.match_info['filename']
+    if '\x00' in filename:
+        raise web.HTTPNotFound()
+    download_route = prefix in (config.URL_PREFIX + 'download', config.URL_PREFIX + 'audio_download')
+    if download_route:
+        scope = _user_scope(request)
+        if scope is not None:
+            # Aiohttp has decoded the filename exactly once, including literal
+            # '%' in filenames. Reuse its static handler for Range and HEAD.
+            media = scope.media[prefix]
+            base = str(media.get_info()['directory'])
+            target = os.path.realpath(os.path.join(base, filename))
+            if not _is_within_directory(base, target):
                 raise web.HTTPNotFound()
-            break
+            return await next(iter(media)).handler(request)
+
+    # Reserve the private namespace even when native auth is switched off.
+    # Also check resolved paths for symlinks to the namespace.
+    target = os.path.realpath(os.path.join(resource.get_info()['directory'], filename))
+    if is_private_path(filename) or is_private_path(target) or (download_route and _is_within_state_dir(target)):
+        raise web.HTTPNotFound()
     return await handler(request)
 
 
@@ -613,7 +664,6 @@ def _socketio_origin_allowed(origin, environ):
     return False
 
 
-app = web.Application(middlewares=[cross_origin_guard, state_dir_guard])
 _cors_origins = [o.strip() for o in config.CORS_ALLOWED_ORIGINS.split(',') if o.strip()] if config.CORS_ALLOWED_ORIGINS else []
 if '*' in _cors_origins and len(_cors_origins) > 1:
     log.warning(
@@ -621,8 +671,17 @@ if '*' in _cors_origins and len(_cors_origins) > 1:
         "cross-origin requests stay disabled for every origin in the list. Remove '*' if you "
         "need a bookmarklet to reach an authenticated instance.",
         [o for o in _cors_origins if o != '*'])
-sio = socketio.AsyncServer(cors_allowed_origins=_socketio_origin_allowed)
+oidc = OidcWeb(config.oidc_settings, set(_cors_origins)) if config.OIDC_ENABLED else None
+middlewares = [cross_origin_guard]
+if oidc:
+    middlewares.append(oidc.middleware)
+middlewares.append(state_dir_guard)
+app = web.Application(middlewares=middlewares)
+socket_server = AuthenticatedSocketServer if oidc else socketio.AsyncServer
+sio = socket_server(cors_allowed_origins=_socketio_origin_allowed)
 sio.attach(app, socketio_path=config.URL_PREFIX + 'socket.io')
+if oidc:
+    oidc.setup(app, sio)
 routes = web.RouteTableDef()
 def _parse_ytdl_options_overrides(value, *, enabled: bool) -> dict:
     if value is None or value == '':
@@ -814,37 +873,62 @@ def _migrate_legacy_request(post: dict) -> dict:
     return post
 
 class Notifier(DownloadQueueNotifier):
+    def __init__(self, room=_SHARED_ROOM):
+        self.room = room
+
     async def added(self, dl):
         log.info(f"Notifier: Download added - {dl.title}")
-        await sio.emit('added', serializer.encode(dl))
+        await sio.emit('added', serializer.encode(dl), to=self.room)
 
     async def updated(self, dl):
         log.debug(f"Notifier: Download updated - {dl.title}")
-        await sio.emit('updated', serializer.encode(dl))
+        await sio.emit('updated', serializer.encode(dl), to=self.room)
 
     async def completed(self, dl):
         log.info(f"Notifier: Download completed - {dl.title}")
-        await sio.emit('completed', serializer.encode(dl))
+        await sio.emit('completed', serializer.encode(dl), to=self.room)
 
     # These two are logged at debug: clearing a completed list of a thousand
     # wrote a thousand lines, and the request itself is logged once.
     async def canceled(self, id):
         log.debug(f"Notifier: Download canceled - {id}")
-        await sio.emit('canceled', serializer.encode(id))
+        await sio.emit('canceled', serializer.encode(id), to=self.room)
 
     async def cleared(self, id):
         log.debug(f"Notifier: Download cleared - {id}")
-        await sio.emit('cleared', serializer.encode(id))
+        await sio.emit('cleared', serializer.encode(id), to=self.room)
 
-dqueue = DownloadQueue(config, Notifier())
+dqueue = None if _oidc_enabled() else DownloadQueue(config, Notifier())
 
 
 async def _download_queue_startup(app):
-    await dqueue.initialize()
+    if not _oidc_enabled():
+        await dqueue.initialize()
+        return
+    root = state_root(config)
+    if root.resolve() != root:
+        raise RuntimeError(f'Invalid private state directory: {root}')
+    if root.is_dir():
+        restores = []
+        for directory in root.iterdir():
+            if OWNER_KEY.fullmatch(directory.name) and directory.is_dir():
+                restores.extend(_get_user_scope(directory.name).restore_tasks)
+        await asyncio.gather(*restores)
 
 
 async def _shutdown_download_manager(app):
-    dqueue.close()
+    global _user_workers
+    scopes = list(_user_scopes.values())
+    await asyncio.gather(*(scope.subscriptions.stop_background_loop() for scope in scopes))
+    DownloadQueue.close_all([scope.queue for scope in scopes])
+    _user_scopes.clear()
+    if _user_workers is not None:
+        _user_workers.close()
+        _user_workers = None
+    if submgr is not None:
+        await submgr.stop_background_loop()
+    if dqueue is not None:
+        dqueue.close()
     Download.shutdown_manager()
 
 
@@ -869,27 +953,85 @@ app.on_cleanup.append(_shutdown_download_manager)
 
 
 class MetubeSubscriptionNotifier(SubscriptionNotifier):
+    def __init__(self, room=_SHARED_ROOM):
+        self.room = room
+
     async def subscription_added(self, sub: SubscriptionInfo):
         log.info("Subscription added: %s", sub.name)
-        await sio.emit('subscription_added', serializer.encode(sub.to_public_dict()))
+        await sio.emit('subscription_added', serializer.encode(sub.to_public_dict()), to=self.room)
 
     async def subscription_updated(self, sub: SubscriptionInfo):
-        await sio.emit('subscription_updated', serializer.encode(sub.to_public_dict()))
+        await sio.emit('subscription_updated', serializer.encode(sub.to_public_dict()), to=self.room)
 
     async def subscription_removed(self, sub_id: str):
         log.info("Subscription removed: %s", sub_id)
-        await sio.emit('subscription_removed', serializer.encode(sub_id))
+        await sio.emit('subscription_removed', serializer.encode(sub_id), to=self.room)
 
 
-submgr = SubscriptionManager(config, dqueue, MetubeSubscriptionNotifier())
+submgr = None if _oidc_enabled() else SubscriptionManager(config, dqueue, MetubeSubscriptionNotifier())
 
 
 async def _subscription_loop_startup(app):
     """aiohttp on_startup requires awaitable receivers; start_background_loop is sync."""
-    submgr.start_background_loop()
+    if not _oidc_enabled():
+        submgr.start_background_loop()
 
 
 app.on_startup.append(_subscription_loop_startup)
+
+
+class UserScope:
+    def __init__(self, key, workers):
+        self.config = UserConfig(config, key)
+        self.room = f'metube:owner:{key}'
+        self.queue = DownloadQueue(self.config, Notifier(self.room), workers=workers)
+        self.subscriptions = SubscriptionManager(
+            self.config, self.queue, MetubeSubscriptionNotifier(self.room),
+        )
+        self.media = {
+            config.URL_PREFIX + route: web.StaticResource(
+                config.URL_PREFIX + route, directory, show_index=config.DOWNLOAD_DIRS_INDEXABLE,
+            )
+            for route, directory in (
+                ('download', self.config.DOWNLOAD_DIR), ('audio_download', self.config.AUDIO_DOWNLOAD_DIR),
+            )
+        }
+        self.restore_tasks = self.queue.restore()
+
+
+_user_scopes: dict[str, UserScope] = {}
+_user_workers: DownloadWorkers | None = None
+
+
+def _get_user_scope(key: str) -> UserScope:
+    global _user_workers
+    if key not in _user_scopes:
+        if _user_workers is None:
+            _user_workers = DownloadWorkers(config.MAX_CONCURRENT_DOWNLOADS)
+        scope = UserScope(key, _user_workers)
+        _user_scopes[key] = scope
+        scope.subscriptions.start_background_loop()
+    return _user_scopes[key]
+
+
+def _user_scope(request) -> UserScope | None:
+    owner = _oidc_owner(request)
+    return _get_user_scope(owner_key(owner)) if owner is not None else None
+
+
+def _user_config(request):
+    scope = _user_scope(request)
+    return scope.config if scope is not None else config
+
+
+def _download_queue(request):
+    scope = _user_scope(request)
+    return scope.queue if scope is not None else dqueue
+
+
+def _subscription_manager(request):
+    scope = _user_scope(request)
+    return scope.subscriptions if scope is not None else submgr
 
 
 async def _schedule_nightly_update() -> None:
@@ -1047,9 +1189,10 @@ def _playlist_item_limit_field(post: dict) -> int:
     return value
 
 
-def parse_download_options(post: dict) -> tuple[str, DownloadOptions]:
+def parse_download_options(post: dict, *, settings=None) -> tuple[str, DownloadOptions]:
     """Validate an add/subscribe body into its URL and options; raise
     HTTPBadRequest on invalid input."""
+    settings = settings or config
     post = _migrate_legacy_request(dict(post))
     url = post.get('url')
     download_type = post.get('download_type')
@@ -1085,7 +1228,7 @@ def parse_download_options(post: dict) -> tuple[str, DownloadOptions]:
     ytdl_options_presets = _parse_ytdl_options_presets(post)
     ytdl_options_overrides = _parse_ytdl_options_overrides(
         ytdl_options_overrides,
-        enabled=config.ALLOW_YTDL_OPTIONS_OVERRIDES,
+        enabled=settings.ALLOW_YTDL_OPTIONS_OVERRIDES,
     )
     # Not stripped: passwords may legitimately contain leading/trailing spaces.
     if video_password == '':
@@ -1164,7 +1307,7 @@ async def add(request):
     log.info("Received request to add download")
     post = await _read_json_request(request)
     try:
-        url, options = parse_download_options(post)
+        url, options = parse_download_options(post, settings=_user_config(request))
     except web.HTTPBadRequest as e:
         log.error("Bad request: %s", e.reason)
         raise
@@ -1176,7 +1319,7 @@ async def add(request):
         bool(options.folder),
         options.auto_start,
     )
-    status = await dqueue.add(url, options)
+    status = await _download_queue(request).add(url, options)
     return web.Response(text=serializer.encode(status))
 
 
@@ -1191,6 +1334,7 @@ async def formats(request):
 @routes.post(config.URL_PREFIX + 'browse')
 async def browse(request):
     """Flat-probe a playlist/channel URL and list its entries; queues nothing."""
+    settings = _user_config(request)
     post = await _read_json_request(request)
     url = str(post.get('url') or '').strip()
     if not url:
@@ -1199,12 +1343,12 @@ async def browse(request):
     _require_configured_presets(ytdl_options_presets)
     ytdl_options_overrides = _parse_ytdl_options_overrides(
         post.get('ytdl_options_overrides'),
-        enabled=config.ALLOW_YTDL_OPTIONS_OVERRIDES,
+        enabled=settings.ALLOW_YTDL_OPTIONS_OVERRIDES,
     )
     playlist_item_limit = _playlist_item_limit_field(post)
     log.info("Received request to browse playlist (item limit %s)", playlist_item_limit)
     status = await browse_playlist(
-        config, url, playlist_item_limit, ytdl_options_presets, ytdl_options_overrides
+        settings, url, playlist_item_limit, ytdl_options_presets, ytdl_options_overrides
     )
     return web.Response(text=serializer.encode(status))
 
@@ -1218,7 +1362,7 @@ async def presets(request):
 
 @routes.post(config.URL_PREFIX + 'cancel-add')
 async def cancel_add(request):
-    dqueue.cancel_add()
+    _download_queue(request).cancel_add()
     return web.Response(text=serializer.encode({'status': 'ok'}), content_type='application/json')
 
 
@@ -1229,14 +1373,14 @@ async def retry(request):
     # record only once it is confirmed re-queued. A batch form would have to
     # report per-id results for the caller to know which ones to remove.
     post = await _read_json_request(request)
-    status = await dqueue.retry(_require_id(post))
+    status = await _download_queue(request).retry(_require_id(post))
     return web.Response(text=serializer.encode(status), content_type='application/json')
 
 
 @routes.post(config.URL_PREFIX + 'subscribe')
 async def subscribe(request):
     post = await _read_json_request(request)
-    url, options = parse_download_options(post)
+    url, options = parse_download_options(post, settings=_user_config(request))
     cic = post.get('check_interval_minutes')
     if cic is None:
         cic = config.SUBSCRIPTION_DEFAULT_CHECK_INTERVAL
@@ -1261,7 +1405,7 @@ async def subscribe(request):
     if not clip_given:
         options = options.replace(clip_start=None, clip_end=None)
 
-    result = await submgr.add_subscription(
+    result = await _subscription_manager(request).add_subscription(
         url,
         check_interval_minutes=cic,
         options=options,
@@ -1273,7 +1417,7 @@ async def subscribe(request):
 
 @routes.get(config.URL_PREFIX + 'subscriptions')
 async def subscriptions_list(request):
-    return web.Response(text=serializer.encode([s.to_public_dict() for s in submgr.list_all()]))
+    return web.Response(text=serializer.encode([s.to_public_dict() for s in _subscription_manager(request).list_all()]))
 
 
 @routes.post(config.URL_PREFIX + 'subscriptions/update')
@@ -1291,7 +1435,7 @@ async def subscriptions_update(request):
     if not changes:
         raise web.HTTPBadRequest(reason='no valid fields to update')
     log.info("Subscription update requested for %s: %s", sub_id, sorted(changes.keys()))
-    result = await submgr.update_subscription(str(sub_id), changes)
+    result = await _subscription_manager(request).update_subscription(str(sub_id), changes)
     return web.Response(text=serializer.encode(result))
 
 
@@ -1301,7 +1445,7 @@ async def subscriptions_delete(request):
     ids = post.get('ids')
     if not ids or not isinstance(ids, list):
         raise web.HTTPBadRequest(reason='missing ids list')
-    result = await submgr.delete_subscriptions([str(i) for i in ids])
+    result = await _subscription_manager(request).delete_subscriptions([str(i) for i in ids])
     return web.Response(text=serializer.encode(result))
 
 
@@ -1312,7 +1456,7 @@ async def subscriptions_check(request):
     if ids is not None and not isinstance(ids, list):
         raise web.HTTPBadRequest(reason='ids must be a list')
     log.info("Subscription check-now requested for ids=%s", ids if ids else "all-enabled")
-    result = await submgr.check_now([str(i) for i in ids] if ids else None)
+    result = await _subscription_manager(request).check_now([str(i) for i in ids] if ids else None)
     return web.Response(text=serializer.encode(result))
 
 def _require_id(post: dict) -> str:
@@ -1340,7 +1484,8 @@ async def delete(request):
     delete_files = post.get('delete_files', False)
     if not isinstance(delete_files, bool):
         raise web.HTTPBadRequest(reason="'delete_files' must be a boolean")
-    status = await (dqueue.cancel(ids) if where == 'queue' else dqueue.clear(ids, delete_files=delete_files))
+    queue = _download_queue(request)
+    status = await (queue.cancel(ids) if where == 'queue' else queue.clear(ids, delete_files=delete_files))
     log.info(f"Download delete request processed for {len(ids)} ids, where: {where}")
     log.debug(f"Deleted ids: {ids}")
     return web.Response(text=serializer.encode(status))
@@ -1350,7 +1495,7 @@ async def start(request):
     post = await _read_json_request(request)
     ids = _require_id_list(post)
     log.info(f"Received request to start pending downloads for ids: {ids}")
-    status = await dqueue.start_pending(ids)
+    status = await _download_queue(request).start_pending(ids)
     return web.Response(text=serializer.encode(status))
 
 
@@ -1382,6 +1527,8 @@ def warn_if_cookiefile_shadowed():
 
 @routes.post(config.URL_PREFIX + 'upload-cookies')
 async def upload_cookies(request):
+    settings = _user_config(request)
+    cookies_path = settings.cookies_path if isinstance(settings, UserConfig) else COOKIES_PATH
     reader = await request.multipart()
     field = await reader.next()
     if field is None or field.name != 'cookies':
@@ -1399,23 +1546,29 @@ async def upload_cookies(request):
             return web.Response(status=400, text=serializer.encode({'status': 'error', 'msg': 'Cookie file too large (max 1MB)'}))
         content.extend(chunk)
 
-    tmp_cookie_path = f"{COOKIES_PATH}.tmp"
-    with open(tmp_cookie_path, 'wb') as f:
-        f.write(content)
-    # Cookies are sensitive auth material; restrict to owner read/write only
-    # (the container's default umask would otherwise leave them group/world readable).
+    fd, temp_path = tempfile.mkstemp(prefix='.cookies-', dir=os.path.dirname(cookies_path))
     try:
-        os.chmod(tmp_cookie_path, 0o600)
-    except OSError as exc:
-        log.warning(f'Could not restrict permissions on cookies file: {exc}')
-    os.replace(tmp_cookie_path, COOKIES_PATH)
-    warn_if_cookiefile_shadowed()
-    config.set_runtime_override('cookiefile', COOKIES_PATH)
+        with os.fdopen(fd, 'wb') as f:
+            f.write(content)
+        os.replace(temp_path, cookies_path)
+    finally:
+        Path(temp_path).unlink(missing_ok=True)
+    if settings is config:
+        warn_if_cookiefile_shadowed()
+        config.set_runtime_override('cookiefile', COOKIES_PATH)
     log.info(f'Cookies file uploaded ({size} bytes)')
     return web.Response(text=serializer.encode({'status': 'ok', 'msg': f'Cookies uploaded ({size} bytes)'}))
 
 @routes.post(config.URL_PREFIX + 'delete-cookies')
 async def delete_cookies(request):
+    settings = _user_config(request)
+    if isinstance(settings, UserConfig):
+        try:
+            os.remove(settings.cookies_path)
+        except FileNotFoundError:
+            return web.Response(status=400, text=serializer.encode({'status': 'error', 'msg': 'No uploaded cookies to delete'}))
+        return web.Response(text=serializer.encode({'status': 'ok'}))
+
     has_uploaded_cookies = os.path.exists(COOKIES_PATH)
     configured_cookiefile = config.YTDL_OPTIONS.get('cookiefile')
     has_manual_cookiefile = isinstance(configured_cookiefile, str) and configured_cookiefile and configured_cookiefile != COOKIES_PATH
@@ -1443,6 +1596,11 @@ async def delete_cookies(request):
 
 @routes.get(config.URL_PREFIX + 'cookie-status')
 async def cookie_status(request):
+    settings = _user_config(request)
+    if isinstance(settings, UserConfig):
+        return web.Response(text=serializer.encode({
+            'status': 'ok', 'has_cookies': os.path.isfile(settings.cookies_path),
+        }))
     configured_cookiefile = config.YTDL_OPTIONS.get('cookiefile')
     has_configured_cookies = isinstance(configured_cookiefile, str) and os.path.exists(configured_cookiefile)
     has_uploaded_cookies = os.path.exists(COOKIES_PATH)
@@ -1451,27 +1609,28 @@ async def cookie_status(request):
 
 @routes.get(config.URL_PREFIX + 'history')
 async def history(request):
+    queue = _download_queue(request)
     history = { 'done': [], 'queue': [], 'pending': []}
 
     # Served from the in-memory queues (like the socket 'all' event) rather
     # than saved_items(), which reloads and re-compacts the on-disk state on
     # every call.
-    for _, v in dqueue.queue.items():
+    for _, v in queue.queue.items():
         history['queue'].append(v.info)
-    for _, v in dqueue.done.items():
+    for _, v in queue.done.items():
         history['done'].append(v.info)
-    for _, v in dqueue.pending.items():
+    for _, v in queue.pending.items():
         history['pending'].append(v.info)
 
     log.info("Sending download history")
     return web.Response(text=serializer.encode(history))
 
-async def _emit_connect_finish(sid):
+async def _emit_connect_finish(sid, scope):
     """Slow connect-finish events, dispatched off the connect-ACK path.
 
     The socket.io connect ACK is sent only after the ``connect`` handler
     returns, so any work awaited there delays the handshake. ``get_custom_dirs()``
-    runs ``path.glob('**/')`` over the whole download tree (over 100s on a
+    walks the whole download tree (over 100s on a
     large library) and ``get_options_update_time()`` touches the filesystem;
     emitting them inline kept the client stuck on "Connecting..." long past the
     engine.io ping window. Both are therefore dispatched as a background task
@@ -1480,7 +1639,10 @@ async def _emit_connect_finish(sid):
     """
     loop = asyncio.get_running_loop()
     if config.CUSTOM_DIRS:
-        dirs = await loop.run_in_executor(None, get_custom_dirs)
+        if scope is None:
+            dirs = await loop.run_in_executor(None, get_custom_dirs)
+        else:
+            dirs = await loop.run_in_executor(None, get_custom_dirs, scope.config)
         await sio.emit('custom_dirs', serializer.encode(dirs), to=sid)
     if config.YTDL_OPTIONS_FILE:
         options_update = await loop.run_in_executor(None, get_options_update_time)
@@ -1488,8 +1650,16 @@ async def _emit_connect_finish(sid):
 
 @sio.event
 async def connect(sid, environ):
+    try:
+        scope = _user_scope(environ.get('aiohttp.request'))
+    except web.HTTPUnauthorized:
+        return False
+    queue = scope.queue if scope is not None else dqueue
+    subscriptions = scope.subscriptions if scope is not None else submgr
+    settings = scope.config if scope is not None else config
+    await sio.enter_room(sid, scope.room if scope is not None else _SHARED_ROOM)
     log.info(f"Client connected: {sid}")
-    # Gather + serialize on the event loop: ``dqueue.get()`` iterates the queue
+    # Gather + serialize on the event loop: ``queue.get()`` iterates the queue
     # dicts and the encoder reads ``DownloadInfo`` objects the progress hooks
     # are updating, so a worker thread risks ``RuntimeError: dictionary changed
     # size during iteration`` (the client would get no ``all`` event). A ~53 KB
@@ -1497,16 +1667,16 @@ async def connect(sid, environ):
     # handshake -- ``_save_dict_async`` serializes on the loop for the same
     # reason. 'all' goes out first: the UI populates its state from it before
     # the finer-grained events that may follow.
-    await sio.emit('all', serializer.encode(dqueue.get()), to=sid)
-    await sio.emit('subscriptions_all', serializer.encode([s.to_public_dict() for s in submgr.list_all()]), to=sid)
+    await sio.emit('all', serializer.encode(queue.get()), to=sid)
+    await sio.emit('subscriptions_all', serializer.encode([s.to_public_dict() for s in subscriptions.list_all()]), to=sid)
     await sio.emit('formats', serializer.encode(format_catalog.public_catalog()), to=sid)
-    await sio.emit('configuration', serializer.encode(config.frontend_safe()), to=sid)
+    await sio.emit('configuration', serializer.encode(settings.frontend_safe()), to=sid)
     # The slow directory / ytdl-options emits must NOT be awaited here: the
     # connect ACK is sent only when this handler returns, so awaiting them
     # would delay the handshake past the engine.io ping window. Dispatch them
     # as a background task (strong-referenced, failures logged) so the ACK
     # goes out immediately.
-    bg_tasks.create_task(_emit_connect_finish(sid), name=f"connect_finish_{sid}")
+    bg_tasks.create_task(_emit_connect_finish(sid, scope), name=f"connect_finish_{sid}")
 
 _CUSTOM_DIRS_CACHE_TTL_SECONDS = 5
 # (key, time, value) of the last listing; a connect storm reuses it.
@@ -1525,29 +1695,31 @@ def _list_subdirs(base: str) -> list[str]:
     root = pathlib.Path(base)
     exclude = config.CUSTOM_DIRS_EXCLUDE_RE
     dirs = ['']
-    for path in root.glob('**/'):
-        rel = path.relative_to(root).as_posix()
-        if rel == '.' or (exclude is not None and exclude.search(rel)):
-            continue
-        dirs.append(rel)
+    for path, children, _ in root.walk():
+        for child in children[:]:
+            rel = (path / child).relative_to(root).as_posix()
+            if is_private_path(rel):
+                children.remove(child)
+            elif exclude is None or not exclude.search(rel):
+                dirs.append(rel)
     return dirs
 
 
-def get_custom_dirs():
+def get_custom_dirs(settings=None):
     global _custom_dirs_cache
+    settings = settings or config
     now = time.monotonic()
-    key = (config.DOWNLOAD_DIR, config.AUDIO_DOWNLOAD_DIR, config.CUSTOM_DIRS_EXCLUDE_REGEX)
-    if (
-        _custom_dirs_cache is not None
-        and _custom_dirs_cache[0] == key
-        and now - _custom_dirs_cache[1] < _CUSTOM_DIRS_CACHE_TTL_SECONDS
-    ):
-        return _custom_dirs_cache[2]
+    key = (settings.DOWNLOAD_DIR, settings.AUDIO_DOWNLOAD_DIR, settings.CUSTOM_DIRS_EXCLUDE_REGEX)
+    # Another socket's worker can replace the cache at any time. Check and
+    # return the same snapshot so the result always belongs to this owner.
+    cached = _custom_dirs_cache
+    if cached is not None and cached[0] == key and now - cached[1] < _CUSTOM_DIRS_CACHE_TTL_SECONDS:
+        return cached[2]
 
-    download_dir = _list_subdirs(config.DOWNLOAD_DIR)
+    download_dir = _list_subdirs(settings.DOWNLOAD_DIR)
     audio_download_dir = download_dir
-    if config.DOWNLOAD_DIR != config.AUDIO_DOWNLOAD_DIR:
-        audio_download_dir = _list_subdirs(config.AUDIO_DOWNLOAD_DIR)
+    if settings.DOWNLOAD_DIR != settings.AUDIO_DOWNLOAD_DIR:
+        audio_download_dir = _list_subdirs(settings.AUDIO_DOWNLOAD_DIR)
 
     result = {
         "download_dir": download_dir,
@@ -1565,6 +1737,26 @@ async def index(request):
     if 'metube_theme' not in request.cookies:
         response.set_cookie('metube_theme', config.DEFAULT_THEME)
     return response
+
+def _owned_clip_path(request, filename):
+    if not _oidc_owner(request):
+        raise web.HTTPForbidden()
+    owner_root = os.path.realpath(_user_config(request).DOWNLOAD_DIR)
+    media_root = os.path.realpath(config.DOWNLOAD_DIR)
+    if owner_root == media_root or not _is_within_directory(media_root, owner_root):
+        raise web.HTTPServiceUnavailable()
+    path = Path(filename)
+    if path.is_absolute() or '..' in path.parts or '\x00' in filename:
+        return None
+    target = os.path.realpath(os.path.join(owner_root, filename))
+    if not _is_within_directory(owner_root, target) or not os.path.isfile(target):
+        return None
+    return os.path.relpath(target, media_root)
+
+
+if config.SIPHON_CLIP_BROKER:
+    register_clip_routes(routes, config.URL_PREFIX, _owned_clip_path)
+
 
 @routes.get(config.URL_PREFIX + 'robots.txt')
 async def robots(request):
@@ -1699,7 +1891,7 @@ if __name__ == '__main__':
 
 
     # Auto-detect cookie file on startup
-    if os.path.exists(COOKIES_PATH):
+    if not _oidc_enabled() and os.path.exists(COOKIES_PATH):
         warn_if_cookiefile_shadowed()
         config.set_runtime_override('cookiefile', COOKIES_PATH)
         log.info(f'Cookie file detected at {COOKIES_PATH}')
@@ -1708,9 +1900,11 @@ if __name__ == '__main__':
         ssl_context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
         ssl_context.load_cert_chain(certfile=config.CERTFILE, keyfile=config.KEYFILE)
         web.run_app(app, host=config.HOST, port=config.PORT, ssl_context=ssl_context, access_log=isAccessLogEnabled(),
+                    access_log_class=OidcAccessLogger if oidc else web.AccessLogger,
                     shutdown_timeout=_SHUTDOWN_REQUEST_SECONDS)
     else:
         web.run_app(app, host=config.HOST, port=config.PORT, access_log=isAccessLogEnabled(),
+                    access_log_class=OidcAccessLogger if oidc else web.AccessLogger,
                     shutdown_timeout=_SHUTDOWN_REQUEST_SECONDS)
     if _RESTART_FOR_UPDATE:
         sys.exit(42)

@@ -33,6 +33,7 @@ from subscriptions import (
     is_channel_extraction, unexpected_ytdl_error,
 )
 from url_guard import validate_url, install_socket_guard, download_proxies
+from user_data import UserConfig, confine_ytdl_state, is_private_path
 import ffmpeg_guard  # noqa: F401 -- importing it puts ffmpeg's connections behind the guard
 from urllib.parse import urlsplit
 
@@ -351,6 +352,8 @@ def _is_state_path(real_state_dir: str | None, real_roots, real_target: str) -> 
     ``.`` when run from source), downloads legitimately land beside the state
     files, so only the state file names are protected.
     """
+    if is_private_path(real_target) and not (real_state_dir and is_private_path(real_state_dir)):
+        return True
     if not real_state_dir or not _is_within_directory(real_state_dir, real_target):
         return False
     if not any(_is_within_directory(real_state_dir, root) for root in real_roots):
@@ -1666,22 +1669,28 @@ class PersistentQueue:
             except Exception:
                 log.exception("PersistentQueue:%s could not save its state", self.identifier)
 
+class DownloadWorkers:
+    def __init__(self, limit):
+        self.semaphore = asyncio.Semaphore(limit)
+        # Each active download parks two threads (join and status reads).
+        self.executor = ThreadPoolExecutor(max_workers=2 * limit + 2, thread_name_prefix="dl")
+
+    def close(self):
+        self.executor.shutdown(wait=False, cancel_futures=True)
+
+
 class DownloadQueue:
-    def __init__(self, config, notifier):
+    def __init__(self, config, notifier, *, workers=None):
         self.config = config
         self.notifier = notifier
         self.queue = PersistentQueue("queue", self.config.STATE_DIR + '/queue')
         self.done = PersistentQueue("completed", self.config.STATE_DIR + '/completed')
         self.pending = PersistentQueue("pending", self.config.STATE_DIR + '/pending')
         self.active_downloads = set()
-        self.semaphore = asyncio.Semaphore(self.config.MAX_CONCURRENT_DOWNLOADS)
-        # Each active download parks two threads for its whole duration
-        # (proc.join + status_queue.get), so they get a pool of their own and
-        # cannot hold up anything else that runs in a thread.
-        self._download_executor = ThreadPoolExecutor(
-            max_workers=2 * self.config.MAX_CONCURRENT_DOWNLOADS + 2,
-            thread_name_prefix="dl",
-        )
+        self._owns_workers = workers is None
+        self._workers = workers or DownloadWorkers(self.config.MAX_CONCURRENT_DOWNLOADS)
+        self.semaphore = self._workers.semaphore
+        self._download_executor = self._workers.executor
         self.done.load()
         self._add_generation = 0
         # URLs canceled while a top-level add was in flight, so a playlist
@@ -1732,10 +1741,15 @@ class DownloadQueue:
             await self.notifier.completed(info)
 
     async def initialize(self):
+        self.restore()
+
+    def restore(self):
         log.info("Initializing DownloadQueue")
         self._start_live_monitor()
-        bg_tasks.create_task(self.__import_queue(), name="import_queue")
-        bg_tasks.create_task(self.__import_pending(), name="import_pending")
+        return (
+            bg_tasks.create_task(self.__import_queue(), name="import_queue"),
+            bg_tasks.create_task(self.__import_pending(), name="import_pending"),
+        )
 
     def _start_live_monitor(self) -> None:
         if self._live_monitor_task is not None and not self._live_monitor_task.done():
@@ -1902,6 +1916,8 @@ class DownloadQueue:
                 log.info(f"Download {download.info.title} was canceled, skipping start.")
                 return
             try:
+                if isinstance(self.config, UserConfig):
+                    self.config.apply_cookies(download.ytdl_opts)
                 await download.start(self.notifier, self._download_executor)
             except Exception as exc:
                 # Starting can fail before yt-dlp runs at all: the Manager or
@@ -1968,6 +1984,9 @@ class DownloadQueue:
         # YTDL_OPTIONS (or a preset), where it then beat OUTPUT_TEMPLATE in
         # every later download.
         opts = copy.deepcopy(opts)
+        if isinstance(self.config, UserConfig):
+            opts.pop('paths', None)
+        confine_ytdl_state(self.config, opts)
         if video_password:
             # The dedicated field always wins over a "videopassword" that a
             # preset or override might also set — it's the only place this key
@@ -2019,6 +2038,14 @@ class DownloadQueue:
         files in its own folder, as the yt-dlp CLI does without a temp path.
         """
         temp_dir = os.path.realpath(self.config.TEMP_DIR)
+        if isinstance(self.config, UserConfig):
+            # Separate in-progress files for matching basenames in different
+            # output folders. Keep incomplete media outside the served roots.
+            audio = self.config.AUDIO_DOWNLOAD_DIR
+            video = self.config.DOWNLOAD_DIR
+            base = audio if _is_within_directory(audio, dldirectory) else video
+            kind = 'audio' if base == audio and base != video else 'video'
+            return os.path.join(temp_dir, kind, os.path.relpath(dldirectory, base))
         roots = {os.path.realpath(self.config.DOWNLOAD_DIR), os.path.realpath(self.config.AUDIO_DOWNLOAD_DIR)}
         return dldirectory if temp_dir in roots else self.config.TEMP_DIR
 
@@ -2134,7 +2161,7 @@ class DownloadQueue:
             'skip_download': True,
             'extract_flat': True,
             'allow_playlist_files': True,
-            'paths': {"home": dldirectory, "temp": self.config.TEMP_DIR},
+            'paths': {"home": dldirectory, "temp": self.__temp_dir_for(dldirectory)},
             # Feed-level keys only; per-item names are resolved by __add_download.
             'outtmpl': {
                 'pl_infojson': template,
@@ -2474,6 +2501,8 @@ class DownloadQueue:
                             if not _is_within_directory(real_base_directory, full_path):
                                 log.warning(f'skipping deletion of "{rel_name}" for download {id}: resolves outside the download directory')
                                 continue
+                            if _is_state_path(os.path.realpath(self.config.STATE_DIR), (real_base_directory,), full_path):
+                                continue
                             try:
                                 os.remove(full_path)
                             except FileNotFoundError:
@@ -2490,12 +2519,19 @@ class DownloadQueue:
                 list((k, v.info) for k, v in self.done.items()))
 
     def close(self):
+        self.close_all((self,))
+
+    @staticmethod
+    def close_all(queues):
+        for queue in queues:
+            if queue._live_monitor_task is not None:
+                queue._live_monitor_task.cancel()
         # Kill any still-running download subprocesses (and their ffmpeg
         # children) before tearing down the executor, so they aren't orphaned
         # when the server exits. Their queue entries stay persisted and are
         # re-imported/restarted on next startup.
         running = [
-            download for _key, download in list(self.queue.items())
+            download for queue in queues for _key, download in queue.queue.items()
             if download.started() and download.running()
         ]
         for download in running:
@@ -2510,8 +2546,9 @@ class DownloadQueue:
             time.sleep(0.05)
         for download in running:
             download._kill_if_alive()
-        self._download_executor.shutdown(wait=False, cancel_futures=True)
-        # Unlike the download executor these are drained, not cancelled: a
-        # queued write is the newest state and must reach disk before exit.
-        for queue in (self.queue, self.pending, self.done):
-            queue.close()
+        for queue in queues:
+            if queue._owns_workers:
+                queue._workers.close()
+            # Drain queued state writes so they reach disk before exit.
+            for store in (queue.queue, queue.pending, queue.done):
+                store.close()

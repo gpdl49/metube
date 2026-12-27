@@ -67,6 +67,15 @@ describe('NavbarComponent', () => {
 
   const entry = (status: string, speed = 0) => ({ status, speed }) as unknown as Download;
 
+  it('offers local sign-out when the server enables browser sessions', () => {
+    const fixture = create();
+    const form = () => fixture.nativeElement.querySelector('form[action="auth/logout"]');
+    expect(form()).toBeNull();
+    fixture.componentRef.setInput('showSignOut', true);
+    fixture.detectChanges();
+    expect(form().method).toBe('post');
+  });
+
   it('counts the downloads that were loaded before it was created', () => {
     downloads.queue.set('a', entry('downloading', 2048));
     downloads.queue.set('b', entry('postprocessing'));
