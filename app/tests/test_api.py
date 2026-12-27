@@ -1145,6 +1145,7 @@ async def test_connect_sends_the_catalog_with_the_configuration(mock_dqueue, mon
         emitted.append((event, data))
 
     monkeypatch.setattr(main.sio, 'emit', fake_emit)
+    monkeypatch.setattr(main.sio, 'enter_room', AsyncMock())
     monkeypatch.setattr(main, 'submgr', MagicMock(list_all=MagicMock(return_value=[])))
     monkeypatch.setattr(main.config, 'CUSTOM_DIRS', False)
     monkeypatch.setattr(main.config, 'YTDL_OPTIONS_FILE', '')
@@ -1171,6 +1172,7 @@ async def test_connect_builds_payload_on_the_event_loop(mock_dqueue, monkeypatch
         emitted.append((event, data))
 
     monkeypatch.setattr(main.sio, 'emit', fake_emit)
+    monkeypatch.setattr(main.sio, 'enter_room', AsyncMock())
     monkeypatch.setattr(main, 'submgr', MagicMock(list_all=MagicMock(return_value=[])))
     monkeypatch.setattr(main.config, 'CUSTOM_DIRS', False)
     monkeypatch.setattr(main.config, 'YTDL_OPTIONS_FILE', '')
@@ -1209,6 +1211,7 @@ async def test_connect_emits_all_first_and_preserves_the_two_tuple_payload(mock_
     # One in-flight and one finished entry so the 2-tuple is observable.
     mock_dqueue.get = MagicMock(return_value=([{"id": "q"}], [{"id": "d"}]))
     monkeypatch.setattr(main.sio, 'emit', fake_emit)
+    monkeypatch.setattr(main.sio, 'enter_room', AsyncMock())
     monkeypatch.setattr(main, 'submgr', MagicMock(list_all=MagicMock(return_value=[])))
     monkeypatch.setattr(main.config, 'CUSTOM_DIRS', False)
     monkeypatch.setattr(main.config, 'YTDL_OPTIONS_FILE', '')
@@ -1252,6 +1255,7 @@ async def test_connect_dispatches_slow_finish_events_off_the_ack_path(mock_dqueu
         return asyncio.ensure_future(coro)
 
     monkeypatch.setattr(main.sio, 'emit', fake_emit)
+    monkeypatch.setattr(main.sio, 'enter_room', AsyncMock())
     monkeypatch.setattr(main.bg_tasks, 'create_task', spy_create_task)
     monkeypatch.setattr(main, 'submgr', MagicMock(list_all=MagicMock(return_value=[])))
     monkeypatch.setattr(main.config, 'CUSTOM_DIRS', True)

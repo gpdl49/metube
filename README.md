@@ -74,6 +74,7 @@ MeTube is configured with environment variables: `-e NAME=value` on the `docker 
 | `CREATE_CUSTOM_DIRS` | `true` | Let that field create folders that don't exist yet. |
 | `CUSTOM_DIRS_EXCLUDE_REGEX` | `(^\|/)[.@].*$` | Folders left out of the field's suggestions; the default hides names starting with `.` or `@`. Empty hides none. |
 | `DEFAULT_FOLDER` | | Folder the field starts with, relative to the download directory. Requires `CUSTOM_DIRS`. |
+| `SIPHON_CLIP_BROKER` | `false` | Enable authenticated clip and subtitle requests to the pod-local Siphon Clips worker at 127.0.0.1:8080. Requires native OIDC and identical download mounts. |
 | `DOWNLOAD_DIRS_INDEXABLE` | `false` | Serve browsable listings of the download directories. |
 
 ### File naming
@@ -105,6 +106,16 @@ Templates use [yt-dlp's output template syntax](https://github.com/yt-dlp/yt-dlp
 | `HOST` | `0.0.0.0` | Address to listen on. The default is every IPv4 interface; `*` (or empty) adds IPv6; `::` is IPv6 only. |
 | `PORT` | `8081` | Port to listen on. |
 | `URL_PREFIX` | `/` | Base path, for serving MeTube under a subpath of a [reverse proxy](https://github.com/alexta69/metube/wiki/Reverse-proxy-configurations). |
+| `OIDC_ENABLED` | `false` | Enable this fork's ZITADEL OIDC mode. Browser sessions are local to a single MeTube process, expire with the verified tokens or after eight hours, and end on restart. |
+| `OIDC_ISSUER` | | Exact HTTPS ZITADEL issuer, as advertised in its [discovery document](https://zitadel.com/docs/apis/openidoauth/endpoints). Required in OIDC mode. |
+| `OIDC_PUBLIC_URL` | | Public HTTPS MeTube base including `URL_PREFIX`. Register this base plus `/auth/callback` as the redirect URI and use `<base>/healthz` for liveness. |
+| `OIDC_CLIENT_ID` | | ZITADEL confidential Web application client ID in the MeTube project, using authorization code with S256 PKCE and Basic client authentication. |
+| `OIDC_CLIENT_SECRET` | | Secret for the browser client. |
+| `OIDC_API_CLIENT_ID` | | ZITADEL API application client ID in the MeTube project, using [Basic-authenticated introspection](https://zitadel.com/docs/apis/openidoauth/endpoints#introspection_endpoint). |
+| `OIDC_API_CLIENT_SECRET` | | Secret for the introspection client. |
+| `OIDC_API_AUDIENCE` | | MeTube's ZITADEL project ID. API clients request `urn:zitadel:iam:org:project:id:<project-id>:aud` and `urn:zitadel:iam:org:projects:roles`, then send `Authorization: Bearer <access_token>` to existing endpoints. |
+| `OIDC_REQUIRED_ROLE` | | Required role key in MeTube's [project-specific role claim](https://zitadel.com/docs/apis/openidoauth/claims#reserved-claims). OIDC returns 401 for missing or invalid API credentials, 403 for insufficient access, and 503 when verification is unavailable. |
+| `OIDC_API_ALLOWED_CLIENT_IDS` | | Optional comma-separated list of exact originating OAuth client IDs accepted for API bearer tokens. Browser sign-in checks `OIDC_CLIENT_ID` separately. |
 | `HTTPS` | `false` | Serve HTTPS directly, using `CERTFILE` and `KEYFILE`. |
 | `CERTFILE` / `KEYFILE` | | Paths to the HTTPS certificate and key. |
 | `PUBLIC_HOST_URL` | `download/` | Base URL for the links to completed files. The default is relative to MeTube itself; set a full URL if the files are served from elsewhere. |

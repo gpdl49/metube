@@ -9,6 +9,9 @@ dependencies = [
     # mutagen and curl-cffi come with the default and curl-cffi extras.
     "yt-dlp[default,curl-cffi,deno]",
     "watchfiles",
+    "authlib>=1.10,<2",
+    "joserfc>=1.8,<2",
+    "httpx2>=2,<3",
 ]
 
 [dependency-groups]

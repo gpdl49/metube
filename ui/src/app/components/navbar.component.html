@@ -36,6 +36,11 @@
         </div>
       }
     </div>
+    @if (showSignOut()) {
+      <form method="post" action="auth/logout">
+        <button type="submit" class="btn btn-outline-light btn-sm">Sign out</button>
+      </form>
+    }
     <!--
     <button class="navbar-toggler" type="button" data-toggle="collapse" data-target="#navbarsDefault" aria-controls="navbarsDefault" aria-expanded="false" aria-label="Toggle navigation">
       <span class="navbar-toggler-icon"></span>
